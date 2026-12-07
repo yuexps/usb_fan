@@ -1,0 +1,165 @@
+name: Build and Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: '是否发布到 GitHub Release 及同步 FnDepot'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  TZ: Asia/Shanghai
+  FNPACK_BIN: fnpack-1.3.4-linux-amd64
+  APP_NAME: yuexps-usb-fan
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.2'
+
+      - name: Extract manifest version
+        id: manifest
+        run: |
+          APP_VER=$(grep -E '^[[:space:]]*version[[:space:]]*=' manifest | head -n 1 | awk -F'=' '{gsub(/[ \t\r]/,"",$2); print $2}')
+          echo "version=${APP_VER}" >> "$GITHUB_OUTPUT"
+          echo "Version: ${APP_VER}"
+
+      - name: Build and pack x86 & arm FPK
+        env:
+          DEVELOPER_KEY: ${{ secrets.DEVELOPER_KEY }}
+          DEVELOPER_CRT: ${{ secrets.DEVELOPER_CRT }}
+        run: |
+          trap 'rm -f /tmp/developer.key /tmp/developer.crt' EXIT
+          chmod +x "${FNPACK_BIN}"
+          sudo cp "${FNPACK_BIN}" /usr/local/bin/fnpack
+
+          FNPACK_ARGS=("--nosign")
+          if [ -n "$DEVELOPER_KEY" ] && [ -n "$DEVELOPER_CRT" ]; then
+            printf '%s' "$DEVELOPER_KEY" | tr -d '\r\n ' | base64 -d > /tmp/developer.key
+            printf '%s' "$DEVELOPER_CRT" | tr -d '\r\n ' | base64 -d > /tmp/developer.crt
+            chmod 600 /tmp/developer.key
+            FNPACK_ARGS=("--key" "/tmp/developer.key" "--cert" "/tmp/developer.crt")
+          fi
+
+          mkdir -p app/server
+
+          # 打包 x86
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o app/server/usb_fan main.go
+          sed -i 's/^platform[[:space:]]*=.*/platform              = x86/' manifest
+          fnpack build "${FNPACK_ARGS[@]}"
+          mv "${APP_NAME}.fpk" "./${APP_NAME}-x86.fpk"
+
+          # 打包 arm
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o app/server/usb_fan main.go
+          sed -i 's/^platform[[:space:]]*=.*/platform              = arm/' manifest
+          fnpack build "${FNPACK_ARGS[@]}"
+          mv "${APP_NAME}.fpk" "./${APP_NAME}-arm.fpk"
+
+      - name: Upload FPK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-${{ steps.manifest.outputs.version }}
+          path: |
+            ${{ env.APP_NAME }}-x86.fpk
+            ${{ env.APP_NAME }}-arm.fpk
+          retention-days: 30
+
+      - name: Create GitHub Release
+        if: ${{ github.event.inputs.publish_release == 'true' || github.event.inputs.publish_release == true }}
+        uses: softprops/action-gh-release@v3
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: v${{ steps.manifest.outputs.version }}
+          name: Release v${{ steps.manifest.outputs.version }}
+          files: |
+            ${{ env.APP_NAME }}-x86.fpk
+            ${{ env.APP_NAME }}-arm.fpk
+          draft: false
+          prerelease: false
+
+      - name: Update FnDepot fnpack.json
+        if: ${{ github.event.inputs.publish_release == 'true' || github.event.inputs.publish_release == true }}
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          VERSION: ${{ steps.manifest.outputs.version }}
+          TAG_NAME: v${{ steps.manifest.outputs.version }}
+        run: |
+          if [ -z "$GH_PAT" ]; then
+            echo "未配置 GH_PAT secret，跳过更新 FnDepot。"
+            exit 0
+          fi
+
+          X86_FILE="${APP_NAME}-x86.fpk"
+          ARM_FILE="${APP_NAME}-arm.fpk"
+          X86_SIZE=$(stat -c %s "$X86_FILE")
+          ARM_SIZE=$(stat -c %s "$ARM_FILE")
+          X86_SHA256=$(sha256sum "$X86_FILE" | awk '{print $1}')
+          ARM_SHA256=$(sha256sum "$ARM_FILE" | awk '{print $1}')
+
+          X86_URL="https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/${X86_FILE}"
+          ARM_URL="https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/${ARM_FILE}"
+
+          PREV_TAG=$(git tag -l "v*" --sort=-v:refname | grep -E '^v[0-9]' | grep -v "^${TAG_NAME}$" | head -n 1)
+          if [ -n "$PREV_TAG" ]; then
+            COMMITS=$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"%s")
+          else
+            COMMITS=$(git log HEAD --no-merges --pretty=format:"%s" -n 20)
+          fi
+          CHANGELOG=$(printf '%s\n' "$COMMITS" | awk 'NF { printf "%s%s", sep, $0; sep="；" }')
+          if [ -z "$CHANGELOG" ]; then
+            CHANGELOG="维护与细节优化"
+          fi
+
+          git clone "https://x-access-token:${GH_PAT}@github.com/yuexps/FnDepot.git" repo_fndepot
+          pushd repo_fndepot > /dev/null
+
+          jq --arg ver "$VERSION" \
+             --arg changelog "$CHANGELOG" \
+             --arg x86_url "$X86_URL" \
+             --arg x86_sha "$X86_SHA256" \
+             --argjson x86_size "$X86_SIZE" \
+             --arg arm_url "$ARM_URL" \
+             --arg arm_sha "$ARM_SHA256" \
+             --argjson arm_size "$ARM_SIZE" \
+             '
+             .apps["yuexps-usb-fan"].platform = ["x86", "arm"]
+             | .apps["yuexps-usb-fan"].releases[$ver] = {
+                 "changelog": $changelog,
+                 "packages": {
+                   "x86": {
+                     "download_url": $x86_url,
+                     "sha256": $x86_sha,
+                     "size": $x86_size
+                   },
+                   "arm": {
+                     "download_url": $arm_url,
+                     "sha256": $arm_sha,
+                     "size": $arm_size
+                   }
+                 }
+               }
+             ' fnpack.json > fnpack.json.tmp && mv fnpack.json.tmp fnpack.json
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add fnpack.json
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: bump yuexps-usb-fan to ${VERSION}"
+            BRANCH=$(git rev-parse --abbrev-ref HEAD)
+            git push "https://x-access-token:${GH_PAT}@github.com/yuexps/FnDepot.git" "$BRANCH"
+          fi
+          popd > /dev/null

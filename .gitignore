@@ -1,1 +1,4 @@
-yuexps-usb-fan.fpk
+*.fpk
+developer.key
+developer.crt
+developer.csr
