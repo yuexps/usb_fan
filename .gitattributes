@@ -12,3 +12,4 @@ build.cmd text eol=crlf
 *.exe binary
 *.fpk binary
 usb_fan binary
+fnpack-* binary
